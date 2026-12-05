@@ -6,6 +6,10 @@ on:
     branches: [ main, master ]
     paths:
       - '*.zip'
+      - '**/*.zip'
+      - 'app/**'
+      - '*.gradle.kts'
+      - 'gradle.properties'
       - '.github/workflows/build-apk-from-zip.yml'
 
 permissions:
@@ -13,61 +17,135 @@ permissions:
 
 jobs:
   build:
+    name: Extract, test and compile APK
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and extract project ZIP
+      - name: Locate and extract Android project
         shell: bash
         run: |
           set -euo pipefail
-          archive="$(find . -maxdepth 1 -type f -iname 'BetaMusic-Android*.zip' -print -quit)"
-          if [ -z "$archive" ]; then
-            echo "::error::No BetaMusic-Android*.zip found at repository root."
-            echo "Root files:"
-            ls -la
-            exit 1
-          fi
-          echo "Using archive: $archive"
-          mkdir -p _extract
-          unzip -q "$archive" -d _extract
-          project_root="$(find _extract -type f -name settings.gradle.kts -print -quit | xargs -r dirname)"
-          if [ -z "$project_root" ]; then
-            echo "::error::settings.gradle.kts not found inside the ZIP."
-            find _extract -maxdepth 4 -type f | head -100
-            exit 1
-          fi
-          cp -a "$project_root"/. .
-          test -f settings.gradle.kts
-          test -d app
-          echo "Project extracted from $project_root"
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          import shutil
+          import sys
+          import zipfile
 
-      - name: Set up Java 21
+          repo = Path.cwd()
+
+          # Also allow the user to upload the extracted project directly.
+          if (repo / "settings.gradle.kts").is_file() and (repo / "app/build.gradle.kts").is_file():
+              print("Android project already exists at repository root; extraction skipped.")
+              raise SystemExit(0)
+
+          archives = sorted(
+              p for p in repo.rglob("*.zip")
+              if p.is_file() and ".git" not in p.parts and "_extract" not in p.parts
+          )
+          usable = []
+          for archive in archives:
+              try:
+                  with zipfile.ZipFile(archive) as zf:
+                      names = {PurePosixPath(n).as_posix().lstrip("./") for n in zf.namelist()}
+                      for name in names:
+                          path = PurePosixPath(name)
+                          if path.name == "settings.gradle.kts":
+                              prefix = str(path.parent)
+                              gradle_file = f"{prefix}/app/build.gradle.kts" if prefix != "." else "app/build.gradle.kts"
+                              if gradle_file in names:
+                                  usable.append((archive, prefix))
+                                  break
+              except zipfile.BadZipFile:
+                  print(f"Skipping invalid ZIP: {archive}")
+
+          if not usable:
+              print("::error::No Android project ZIP was found.")
+              print("Upload the project ZIP to the repository (root is recommended), or upload the extracted project files.")
+              print("Repository files at root:")
+              for item in sorted(repo.iterdir()):
+                  if item.name != ".git":
+                      print(f" - {item.name}{'/' if item.is_dir() else ''}")
+              raise SystemExit(1)
+
+          # Do not silently compile an old version when multiple project archives exist.
+          if len(usable) > 1:
+              expected = [x for x in usable if x[0].name == "BetaMusic-Android-Alpha02-Repair.zip"]
+              if len(expected) == 1:
+                  usable = expected
+              else:
+                  print("::error::More than one ZIP contains an Android project. Keep only the intended ZIP in the repository.")
+                  for archive, _ in usable:
+                      print(f" - {archive}")
+                  raise SystemExit(1)
+
+          archive, _ = usable[0]
+          print(f"Using Android project archive: {archive.relative_to(repo)}")
+          extract_dir = repo / "_extract_project"
+          if extract_dir.exists():
+              shutil.rmtree(extract_dir)
+          extract_dir.mkdir()
+
+          with zipfile.ZipFile(archive) as zf:
+              for info in zf.infolist():
+                  member = PurePosixPath(info.filename)
+                  if member.is_absolute() or ".." in member.parts:
+                      raise SystemExit(f"Unsafe path in ZIP archive: {info.filename}")
+              zf.extractall(extract_dir)
+
+          project_roots = [
+              settings.parent for settings in extract_dir.rglob("settings.gradle.kts")
+              if (settings.parent / "app/build.gradle.kts").is_file()
+          ]
+          if len(project_roots) != 1:
+              raise SystemExit(f"Expected one project root with settings.gradle.kts and app/build.gradle.kts; found {len(project_roots)}")
+
+          project_root = project_roots[0]
+          shutil.copytree(project_root, repo, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", ".gradle", "build"))
+          if not (repo / "settings.gradle.kts").is_file() or not (repo / "app/build.gradle.kts").is_file():
+              raise SystemExit("Project extraction finished, but Gradle root files are missing.")
+          print("Android project extracted successfully.")
+          PY
+
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Set up Android SDK (without deprecated tools package)
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
 
-      - name: Install Android SDK packages
+      - name: Install Android platform and build tools
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Set up Gradle
+      - name: Set up Gradle 9.5.0
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '9.6.0'
+          gradle-version: '9.5.0'
 
-      - name: Run tests and build APK
-        run: gradle --no-daemon clean testDebugUnitTest assembleDebug
+      - name: Print build environment
+        run: |
+          java -version
+          gradle --version
+          test -f settings.gradle.kts
+          test -f app/build.gradle.kts
+          test -f app/src/main/AndroidManifest.xml
 
-      - name: Upload APK artifact
+      - name: Run unit tests and build debug APK
+        run: gradle --no-daemon --stacktrace clean testDebugUnitTest assembleDebug
+
+      - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: BetaMusic-Android-debug
